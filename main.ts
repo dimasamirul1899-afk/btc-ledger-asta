@@ -93,6 +93,25 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
+/**
+ * Record a sell-100% order the way the replay will size it: want = total
+ * holdings, qty = want in units at the latest close (or the whole position when
+ * that is as much or more), less sells of this asset already waiting to fill.
+ * Returns false when there is nothing to sell.
+ */
+function recordSell(asset: string, t: number): boolean {
+  const c = latestClose.get(asset);
+  if (c === undefined) return false;
+  const heldQty = pos.get(asset) ?? 0n;
+  if (heldQty <= 0n) return false;
+  let qty = (totalHoldings() * PBTC) / c;
+  if (qty >= heldQty) qty = heldQty;
+  for (const p of pending) if (p.asset === asset && p.side === 'sell') qty -= p.amt;
+  if (qty <= 0n) return false;
+  pending.push({ asset, side: 'sell', amt: qty, t });
+  return true;
+}
+
 /** Per-asset trend state. Closes are stored as floats (pBTC); values are < 2^53, exact. */
 interface AssetState {
   closes: number[];
@@ -161,15 +180,17 @@ function decide(line: string): object {
   const es = s.emaS as number;
   // In the last steps: no new entries; only a trend-break exit.
   if (stepIdx >= TOTAL_STEPS - END_BLOCK) {
-    return held && ef < es ? { action: 'sell', pct: 100 } : HOLD;
+    return held && ef < es && recordSell(asset, t as number) ? { action: 'sell', pct: 100 } : HOLD;
   }
   const rising = s.prevEmaF === null ? false : ef > (s.prevEmaF as number);
   s.prevEmaF = ef;
 
   if (held) {
     if (ef < es || closeNum < s.peakClose * (1 - TRAIL)) {
-      s.lastExit = stepIdx;
-      return { action: 'sell', pct: 100 };
+      if (recordSell(asset, t as number)) {
+        s.lastExit = stepIdx;
+        return { action: 'sell', pct: 100 };
+      }
     }
     return HOLD;
   }
